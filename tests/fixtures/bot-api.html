@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<h3><a name="recent-changes" href="#recent-changes"></a>Recent changes</h3>
+<h4>November 22, 2026</h4>
+<p><strong>Bot API 10.5</strong></p>
+<h3><a name="getting-updates" href="#getting-updates"></a>Getting updates</h3>
+<h4><a href="#update"></a>Update</h4>
+<p>This object represents an incoming update.</p>
+<table>
+  <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
+  <tbody>
+    <tr><td>update_id</td><td>Integer</td><td>The update ID</td></tr>
+    <tr><td>message</td><td>Message</td><td>Optional. New message</td></tr>
+  </tbody>
+</table>
+<h3><a name="available-types" href="#available-types"></a>Available types</h3>
+<h4><a href="#richtext"></a>RichText</h4>
+<p>This object represents a rich formatted text. Currently, it can be either a String for plain text, an Array of <a href="#richtext">RichText</a>, or any of the following types:</p>
+<ul><li><a href="#richtextbold">RichTextBold</a></li></ul>
+<!-- additional objects -->
+<h3><a name="available-methods" href="#available-methods"></a>Available methods</h3>
+<h4><a href="#sendmessage"></a>sendMessage</h4>
+<p>Use this method to send text messages. On success, the sent <a href="#message">Message</a> is returned.</p>
+<table>
+  <thead><tr><th>Parameter</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
+  <tbody><tr><td>text</td><td>String</td><td>Yes</td><td>Text of the message</td></tr></tbody>
+</table>
+<!-- additional methods -->

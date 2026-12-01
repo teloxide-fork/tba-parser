@@ -105,15 +105,26 @@ fn parse_object(raw_object: RawObject) -> Result<Object> {
             ObjectData::Fields(fields.into_iter().map(parse_field).collect::<Result<_>>()?)
         }
         RawObjectData::Fields(_) => ObjectData::Unknown,
-        RawObjectData::Elements(elements) => ObjectData::Elements(
-            elements
+        RawObjectData::Elements(elements) => {
+            let mut types: Vec<_> = elements
                 .into_iter()
                 .map(|elem| elem.plain_text())
                 .map(|s| Type::new(&s))
-                .collect(),
-        ),
+                .collect();
+            // Telegram puts these alternatives in the introductory prose, not the list.
+            if name == "RichText" {
+                let prose = raw_object.description.plain_text();
+                if prose.contains("either a String for plain text") {
+                    types.push(Type::new("String"));
+                }
+                if prose.contains("an Array of RichText") {
+                    types.push(Type::new("Array of RichText"));
+                }
+            }
+            ObjectData::Elements(types)
+        }
     };
-    let docs_link = raw_object.name.a_href().map(make_url_from_fragment)?;
+    let docs_link = tags::normalize_href(&raw_object.name.a_href()?);
     Ok(Object {
         name,
         description,
@@ -140,7 +151,7 @@ fn parse_field(raw_field: RawField) -> Result<Field> {
 
 fn parse_method(raw_method: RawMethod) -> Result<Method> {
     let name = raw_method.name.plain_text();
-    let docs_link = raw_method.name.a_href().map(make_url_from_fragment)?;
+    let docs_link = tags::normalize_href(&raw_method.name.a_href()?);
     let return_type =
         Type::extract_from_text(TypeParsingUnit::Description(&raw_method.description))?;
     let args = raw_method
@@ -282,34 +293,6 @@ impl Type {
             let max = split.next()?.to_string();
             Some((min, max))
         })?;
-        let one_of = sentence::parse_type_custom(Pattern::OneOf, description, |sentence| {
-            let mut one_of = sentence
-                .parts()
-                .iter()
-                .filter(|part| {
-                    part.has_quotes()
-                        || part.is_italic()
-                        || part.as_inner().chars().all(|c| c.is_ascii_digit())
-                })
-                .map(|part| part.as_inner())
-                .cloned()
-                .dedup()
-                .collect::<Vec<_>>();
-
-            let is_everything_numeric =
-                one_of.iter().all(|w| w.chars().all(|c| c.is_ascii_digit()));
-
-            if !is_everything_numeric {
-                one_of = one_of
-                    .iter()
-                    .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
-                    .cloned()
-                    .collect();
-            }
-
-            Some(one_of)
-        })?;
-
         let (min, max) = if let Some((min, max)) = min_max {
             (Some(min), Some(max))
         } else {
@@ -317,32 +300,15 @@ impl Type {
         };
 
         let ty = match Type::new(s) {
-            Type::Integer {
-                default: type_default,
-                min: type_min,
-                max: type_max,
-                one_of: type_one_of,
-            } => {
-                let one_of = if let Some(one_of) = one_of {
-                    one_of
-                        .into_iter()
-                        .map(|x| x.parse::<i64>())
-                        .collect::<Result<_, ParseIntError>>()?
-                } else {
-                    type_one_of
-                };
-
-                Type::Integer {
-                    default: default
-                        .as_deref()
-                        .map(str::parse)
-                        .transpose()?
-                        .or(type_default),
-                    min: min.as_deref().map(str::parse).transpose()?.or(type_min),
-                    max: max.as_deref().map(str::parse).transpose()?.or(type_max),
-                    one_of,
-                }
-            }
+            Type::Integer { .. } => Type::Integer {
+                default: default.as_deref().map(str::parse).transpose()?,
+                min: min.as_deref().map(str::parse).transpose()?,
+                max: max.as_deref().map(str::parse).transpose()?,
+                one_of: sentence::parse_enumeration(description, true)?
+                    .into_iter()
+                    .map(|x| x.parse::<i64>())
+                    .collect::<Result<_, ParseIntError>>()?,
+            },
             Type::Bool {
                 default: type_default,
             } => Type::Bool {
@@ -354,19 +320,12 @@ impl Type {
                     .transpose()?
                     .or(type_default),
             },
-            Type::String {
-                default: type_default,
-                min_len: type_min_len,
-                max_len: type_max_len,
-                one_of: type_one_if,
-            } if default.is_some() || min.is_some() || max.is_some() || one_of.is_some() => {
-                Type::String {
-                    default: default.or(type_default),
-                    min_len: min.as_deref().map(str::parse).transpose()?.or(type_min_len),
-                    max_len: max.as_deref().map(str::parse).transpose()?.or(type_max_len),
-                    one_of: one_of.unwrap_or(type_one_if),
-                }
-            }
+            Type::String { .. } => Type::String {
+                default,
+                min_len: min.as_deref().map(str::parse).transpose()?,
+                max_len: max.as_deref().map(str::parse).transpose()?,
+                one_of: sentence::parse_enumeration(description, false)?,
+            },
             x => x,
         };
 
@@ -530,8 +489,7 @@ impl Argument {
     }
 }
 
-fn make_url_from_fragment(fragment: String) -> String {
-    assert!(fragment.starts_with('#'));
+fn make_url_from_fragment(fragment: &str) -> String {
     format!("{}{}", BOT_API_DOCS_URL, fragment)
 }
 
@@ -613,6 +571,46 @@ impl ElementExt for Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scraper::Html;
+
+    fn enumeration(kind: &str, description: &str) -> Vec<String> {
+        let html = Html::parse_fragment(&format!("<p>{description}</p>"));
+        let paragraph = html.root_element().child_elements().next().unwrap();
+        match Type::new_with_description(kind, TypeParsingUnit::Element(&paragraph)).unwrap() {
+            Type::String { one_of, .. } => one_of,
+            Type::Integer { one_of, .. } => one_of.into_iter().map(|n| n.to_string()).collect(),
+            other => panic!("unexpected type: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn preserves_quoted_digits_in_string_enumerations() {
+        assert_eq!(enumeration("String", "Must be one of “a” for lowercase letters, “A” for uppercase letters, or “1” for decimal numbers"), ["a", "A", "1"]);
+    }
+
+    #[test]
+    fn preserves_first_choice_in_pass_list() {
+        assert_eq!(enumeration("String", "Type of stickers in the set, pass “regular”, “mask”, or “custom_emoji”. By default, a regular sticker set is created."), ["regular", "mask", "custom_emoji"]);
+    }
+
+    #[test]
+    fn examples_are_not_closed_lists() {
+        for marker in ["for example", "e.g.", "such as"] {
+            assert!(enumeration(
+                "String",
+                &format!(
+                    "Codec that was used to encode the video, {marker}, “h264”, “h265”, or “av01”"
+                )
+            )
+            .is_empty());
+        }
+        assert!(enumeration("String", "The username can also end with “agent”, “ai”, “app”, “game”, or “gay”; it is assigned as a secondary username and one ending with “bot” is assigned automatically.").is_empty());
+    }
+
+    #[test]
+    fn preserves_all_numeric_choices() {
+        assert_eq!(enumeration("Integer", "Must be one of <code>6 * 3600</code>, <code>12 * 3600</code>, <code>86400</code>, or <code>2 * 86400</code>"), ["21600", "43200", "86400", "172800"]);
+    }
 
     #[test]
     fn or_type() {

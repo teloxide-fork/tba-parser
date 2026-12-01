@@ -12,7 +12,6 @@ pub enum Pattern {
     ReturnType,
     Default,
     MinMax,
-    OneOf,
 }
 
 impl Pattern {
@@ -54,30 +53,6 @@ impl Pattern {
                     .by_word("characters")
                     .with_offset(-2),
             ],
-            Pattern::OneOf => {
-                vec![
-                    SearcherPattern::default()
-                        .by_word("Can")
-                        .by_word("be")
-                        .by_word("available")
-                        .exclude(),
-                    SearcherPattern::default().by_word("either"),
-                    SearcherPattern::default().by_word("One").by_word("of"),
-                    SearcherPattern::default().by_word("one").by_word("of"),
-                    SearcherPattern::default().by_word("Can").by_word("be"),
-                    SearcherPattern::default()
-                        .by_word("can")
-                        .by_word("be")
-                        .by_quotes()
-                        .with_offset(-1),
-                    SearcherPattern::default()
-                        .by_quotes()
-                        .by_word("or")
-                        .by_quotes()
-                        .with_offset(-3),
-                    SearcherPattern::default().by_word("Choose").by_word("one"),
-                ]
-            }
         }
     }
 }
@@ -129,6 +104,9 @@ impl PartialEq<&[Part]> for SearcherPattern {
 enum SentenceLexer {
     #[regex(r"\.[A-Z][A-Z\d]{2,}")]
     FileExt,
+    #[token("e.g.")]
+    #[token("E.g.")]
+    Example,
     #[regex(r#"[^, "“”\(\)\.\n]+"#)]
     Word,
     #[token(".")]
@@ -244,6 +222,10 @@ impl Part {
 
     pub fn is_italic(&self) -> bool {
         matches!(self.kind, PartKind::Italic)
+    }
+
+    fn is_code(&self) -> bool {
+        matches!(self.kind, PartKind::Code)
     }
 
     pub fn as_inner(&self) -> &String {
@@ -417,7 +399,7 @@ pub(crate) fn parse_node(elem: NodeRef<Node>) -> Result<Vec<Sentence>, ParseErro
                             let part = Part::new(lexeme.to_string());
                             parts.push(part);
                         }
-                        SentenceLexer::Word if !paren => {
+                        SentenceLexer::Word | SentenceLexer::Example if !paren => {
                             let part = Part::new(lexeme.to_string());
                             parts.push(part);
                         }
@@ -503,6 +485,95 @@ pub(crate) fn parse_node(elem: NodeRef<Node>) -> Result<Vec<Sentence>, ParseErro
     }
 
     Ok(sentences)
+}
+
+// A restriction must introduce the list, not just occur somewhere in the description.
+// In particular, starting at a later `"…" or "…"` loses the preceding choices.
+pub(crate) fn parse_enumeration(
+    text: TypeParsingUnit<'_>,
+    integer: bool,
+) -> Result<Vec<String>, ParseError> {
+    fn value(part: &Part, integer: bool) -> Option<String> {
+        if integer {
+            // The API sometimes expresses integer choices as products in <code>.
+            let number = if part.is_code() {
+                part.inner.split('*').try_fold(1_i64, |n, factor| {
+                    n.checked_mul(factor.trim().parse().ok()?)
+                })?
+            } else {
+                part.inner.parse::<i64>().ok()?
+            };
+            Some(number.to_string())
+        } else if part.has_quotes() || part.is_italic() {
+            Some(part.inner.clone())
+        } else {
+            None
+        }
+    }
+
+    for Sentence { parts } in text.sentences()? {
+        let words: Vec<_> = parts.iter().map(|p| p.inner.to_ascii_lowercase()).collect();
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        if words.contains(&"e.g.")
+            || words
+                .windows(2)
+                .any(|w| w == ["for", "example"] || w == ["such", "as"])
+        {
+            continue;
+        }
+        let introducers: &[&[&str]] = &[
+            &["one", "of"],
+            &["choose", "one"],
+            &["either"],
+            &["can", "be"],
+            &["pass"],
+        ];
+        let start = (0..words.len()).find_map(|i| {
+            introducers.iter().find_map(|prefix| {
+                let start = i + prefix.len();
+                (words[i..].starts_with(prefix)
+                    && (parts.get(start).and_then(|p| value(p, integer)).is_some()
+                        || *prefix == ["choose", "one"]))
+                .then_some(start)
+            })
+        });
+        let values = if let Some(start) = start {
+            parts[start..]
+                .iter()
+                .filter_map(|part| value(part, integer))
+                .unique()
+                .collect::<Vec<_>>()
+        } else if !integer {
+            // An inline list like `Poll type, “quiz” or “regular”, defaults to …`
+            // states the alternatives directly. Require consecutive quoted choices
+            // joined with `or`, and no trailing prose other than a default.
+            let Some(start) = parts.iter().position(Part::has_quotes) else {
+                continue;
+            };
+            let end = words
+                .windows(2)
+                .position(|pair| pair == ["defaults", "to"])
+                .unwrap_or(parts.len());
+            if start >= end || !words[start..end].contains(&"or") {
+                continue;
+            }
+            let list = &parts[start..end];
+            if !list.iter().all(|p| p.has_quotes() || *p == "or") {
+                continue;
+            }
+            list.iter()
+                .filter(|p| p.has_quotes())
+                .map(|p| p.inner.clone())
+                .unique()
+                .collect::<Vec<_>>()
+        } else {
+            continue;
+        };
+        if values.len() >= 2 {
+            return Ok(values);
+        }
+    }
+    Ok(Vec::new())
 }
 
 pub fn parse_type_custom<E, T>(
