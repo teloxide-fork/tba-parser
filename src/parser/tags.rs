@@ -33,24 +33,53 @@ struct AnchorHandler {
 impl TagHandler for AnchorHandler {
     fn handle(&mut self, tag: &Handle, printer: &mut StructuredPrinter) {
         self.inner = get_tag_attr(tag, "href")
-            .map(|value| {
-                if value.starts_with('#') {
-                    make_url_from_fragment(value)
-                } else if value.starts_with('/') {
-                    [CORE_TELEGRAM_URL, &value].concat()
-                } else {
-                    value
-                }
-            })
+            .map(|value| normalize_href(&value))
             .map(|value| (printer.data.len(), value))
     }
 
     fn after_handle(&mut self, printer: &mut StructuredPrinter) {
-        let (pos, value) = self.inner.as_ref().unwrap();
+        let Some((pos, value)) = self.inner.as_ref() else {
+            return;
+        };
         if *pos != printer.data.len() {
             printer.insert_str(*pos, "[");
             printer.append_str(&format!("]({})", value));
         }
+    }
+}
+
+pub(super) fn normalize_href(href: &str) -> String {
+    let href = original_href(href);
+    if href.starts_with('#') {
+        make_url_from_fragment(href)
+    } else if href.starts_with('/') && !href.starts_with("//") {
+        [CORE_TELEGRAM_URL, href].concat()
+    } else {
+        href.to_string()
+    }
+}
+
+fn original_href(href: &str) -> &str {
+    let path = [
+        "https://web.archive.org",
+        "http://web.archive.org",
+        "//web.archive.org",
+        CORE_TELEGRAM_URL,
+    ]
+    .iter()
+    .find_map(|host| href.strip_prefix(host))
+    .unwrap_or(href);
+    let Some((stamp, original)) = path.strip_prefix("/web/").and_then(|p| p.split_once('/')) else {
+        return href;
+    };
+    let digits = stamp.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '_');
+    if digits.len() == 14
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && (original.starts_with("https://") || original.starts_with("http://"))
+    {
+        original
+    } else {
+        href
     }
 }
 
@@ -96,6 +125,28 @@ mod tests {
             md,
             format!("[This is a link]({}/bots/webapps)", CORE_TELEGRAM_URL)
         )
+    }
+
+    #[test]
+    fn rewrites_wayback_links_to_originals() {
+        let map = TagsHandlerFactory::new_in_map();
+        for wrapper in [
+            "/web/20250817052931/",
+            "https://web.archive.org/web/20250817052931id_/",
+            "//web.archive.org/web/20250817052931if_/",
+            "https://core.telegram.org/web/20250817052931/",
+        ] {
+            let original = "https://example.org/path?a=b#fragment";
+            let md = html2md::parse_html_custom(
+                &format!(r#"<a href="{wrapper}{original}">docs</a>"#),
+                &map,
+            );
+            assert_eq!(md, format!("[docs]({original})"));
+        }
+        assert_eq!(
+            normalize_href("/web/custom/path"),
+            "https://core.telegram.org/web/custom/path"
+        );
     }
 
     #[test]
