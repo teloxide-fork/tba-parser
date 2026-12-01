@@ -1,13 +1,28 @@
 use crate::util::{ElementRefExt, StrExt};
-use itertools::Itertools;
 use scraper::{ElementRef, Html, Selector};
+use std::convert::TryInto;
+
+// Deliberately much lower than the count in any recent Bot API release.
+const MIN_METHODS: usize = 20;
+const MIN_OBJECTS: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractorError {
-    #[error("No `Recent changes` found in document")]
-    NoRecentChanges,
+    #[error("Missing or out-of-order document section #{0}")]
+    MissingSection(&'static str),
     #[error("No version string found in document")]
     NoVersion,
+    #[error("Incomplete schema: found {methods} methods and {objects} objects (need at least {MIN_METHODS} and {MIN_OBJECTS}, respectively)")]
+    Incomplete { methods: usize, objects: usize },
+    #[error("{name}: table row {row} has {actual} cells, expected {expected}")]
+    InvalidRow {
+        name: String,
+        row: usize,
+        actual: usize,
+        expected: usize,
+    },
+    #[error("{0}: table has no data rows")]
+    EmptyTable(String),
 }
 
 pub struct Extractor {
@@ -30,21 +45,39 @@ impl Extractor {
         let h3 = Selector::parse("h3").unwrap();
         let h4 = Selector::parse("h4").unwrap();
         let table = Selector::parse("table").unwrap();
-        let td = Selector::parse("td").unwrap();
         let p = Selector::parse("p").unwrap();
         let ul = Selector::parse("ul").unwrap();
         let li = Selector::parse("li").unwrap();
         let any = Selector::parse("h3, h4, p, table, ul").unwrap();
+        let sections = [
+            "recent-changes",
+            "getting-updates",
+            "available-types",
+            "available-methods",
+        ];
+        let anchors = sections.map(heading_anchor);
+        let mut next_section = 0;
 
         let mut state = State::SearchRecentChanges;
         let mut select_any = self.doc.select(&any).peekable();
         while let Some(elem) = select_any.next() {
-            let new_state = match state {
-                State::SearchRecentChanges
-                    if h3.matches(&elem) && elem.plain_text() == "Recent changes" =>
-                {
-                    State::GetRecentChange
+            if h3.matches(&elem) {
+                if matches!(state, State::GetRecentChange | State::GetVersion) {
+                    return Err(ExtractorError::NoVersion);
                 }
+                if let Some(anchor) = anchors.get(next_section) {
+                    if elem.select(anchor).next().is_some() {
+                        state = match next_section {
+                            0 => State::GetRecentChange,
+                            1 => State::GetName,
+                            _ => state,
+                        };
+                        next_section += 1;
+                    }
+                }
+                continue;
+            }
+            let new_state = match state {
                 State::GetRecentChange if h4.matches(&elem) => {
                     recent_changes = Some(elem.plain_text());
                     State::GetVersion
@@ -53,20 +86,23 @@ impl Extractor {
                     version = Some(elem);
                     State::SearchGettingUpdates
                 }
-                State::SearchGettingUpdates
-                    if h3.matches(&elem) && elem.plain_text() == "Getting updates" =>
-                {
-                    State::GetName
-                }
                 State::GetName if h4.matches(&elem) => {
                     let name = elem.plain_text();
                     // get rid of elements like `Formatting options`, `Sending files` that are not objects or methods
-                    if name.chars().any(char::is_whitespace) {
+                    if name.is_empty() || name.chars().any(char::is_whitespace) {
                         State::GetName
                     } else if select_any.peek().matches(&table) {
-                        State::GetObjectFields {
-                            name: elem,
-                            description: RawDescription::default(),
+                        let description = RawDescription::default();
+                        if name.as_str().is_first_letter_lowercase() {
+                            State::GetMethodFields {
+                                name: elem,
+                                description,
+                            }
+                        } else {
+                            State::GetObjectFields {
+                                name: elem,
+                                description,
+                            }
                         }
                     } else {
                         State::GetDescription {
@@ -122,7 +158,7 @@ impl Extractor {
                     objects.push(RawObject {
                         name,
                         description,
-                        data: RawObjectData::Fields(extract_fields(&td, elem)),
+                        data: RawObjectData::Fields(extract_fields(name, elem)?),
                     });
 
                     State::GetName
@@ -131,7 +167,7 @@ impl Extractor {
                     methods.push(RawMethod {
                         name,
                         description,
-                        args: extract_args(&td, elem),
+                        args: extract_args(name, elem)?,
                     });
 
                     State::GetName
@@ -150,50 +186,89 @@ impl Extractor {
             state = new_state;
         }
 
+        if let Some(anchor) = sections.get(next_section) {
+            return Err(ExtractorError::MissingSection(anchor));
+        }
+        let recent_changes = recent_changes.ok_or(ExtractorError::NoVersion)?;
+        let version = version.ok_or(ExtractorError::NoVersion)?;
+        if methods.len() < MIN_METHODS || objects.len() < MIN_OBJECTS {
+            return Err(ExtractorError::Incomplete {
+                methods: methods.len(),
+                objects: objects.len(),
+            });
+        }
         Ok(Extracted {
-            recent_changes: recent_changes.ok_or(ExtractorError::NoRecentChanges)?,
-            version: version.ok_or(ExtractorError::NoVersion)?,
+            recent_changes,
+            version,
             methods,
             objects,
         })
     }
 }
 
-fn extract_fields<'a>(td: &Selector, elem: ElementRef<'a>) -> Vec<RawField<'a>> {
-    elem.select(td)
-        .chunks(3)
-        .into_iter()
-        .filter_map(|mut tds| {
-            let name = tds.next()?.plain_text();
-            let kind = tds.next()?.plain_text();
-            let description = tds.next()?;
-            Some(RawField {
-                name,
-                kind,
-                description,
-            })
-        })
-        .collect()
+fn heading_anchor(anchor: &str) -> Selector {
+    Selector::parse(&format!(r##"a[name="{anchor}"], a[href="#{anchor}"]"##)).unwrap()
 }
 
-fn extract_args<'a>(td: &Selector, elem: ElementRef<'a>) -> Vec<RawArgument<'a>> {
-    elem.select(td)
-        .chunks(4)
-        .into_iter()
-        .filter_map(|mut tds| {
-            let name = tds.next()?.plain_text();
-            let kind = tds.next()?.plain_text();
-            let required = tds.next()?.plain_text();
-            let description = tds.next()?;
+fn extract_rows<'a, const N: usize>(
+    name: ElementRef<'a>,
+    table: ElementRef<'a>,
+) -> Result<Vec<[ElementRef<'a>; N]>, ExtractorError> {
+    let tr = Selector::parse(":scope > tr, :scope > :is(thead, tbody, tfoot) > tr").unwrap();
+    let mut rows = Vec::new();
+    for (index, row) in table.select(&tr).enumerate() {
+        let cells: Vec<_> = row.child_elements().collect();
+        // Telegram documents the column names in an all-<th> header row.
+        if index == 0 && !cells.is_empty() && cells.iter().all(|cell| cell.value().name() == "th") {
+            continue;
+        }
+        let actual = cells
+            .iter()
+            .filter(|cell| cell.value().name() == "td")
+            .count();
+        if actual != N || actual != cells.len() {
+            return Err(ExtractorError::InvalidRow {
+                name: name.plain_text(),
+                row: index + 1,
+                expected: N,
+                actual,
+            });
+        }
+        rows.push(cells.try_into().expect("validated table row width"));
+    }
+    if rows.is_empty() {
+        return Err(ExtractorError::EmptyTable(name.plain_text()));
+    }
+    Ok(rows)
+}
 
-            Some(RawArgument {
-                name,
-                kind,
-                required,
-                description,
-            })
+fn extract_fields<'a>(
+    name: ElementRef<'a>,
+    table: ElementRef<'a>,
+) -> Result<Vec<RawField<'a>>, ExtractorError> {
+    Ok(extract_rows(name, table)?
+        .into_iter()
+        .map(|[name, kind, description]| RawField {
+            name: name.plain_text(),
+            kind: kind.plain_text(),
+            description,
         })
-        .collect()
+        .collect())
+}
+
+fn extract_args<'a>(
+    name: ElementRef<'a>,
+    table: ElementRef<'a>,
+) -> Result<Vec<RawArgument<'a>>, ExtractorError> {
+    Ok(extract_rows(name, table)?
+        .into_iter()
+        .map(|[name, kind, required, description]| RawArgument {
+            name: name.plain_text(),
+            kind: kind.plain_text(),
+            required: required.plain_text(),
+            description,
+        })
+        .collect())
 }
 
 fn extract_elements<'a>(li: &Selector, elem: ElementRef<'a>) -> Vec<ElementRef<'a>> {
